@@ -1,0 +1,87 @@
+services:
+  zookeeper:
+    image: confluentinc/cp-zookeeper:7.0.1
+    container_name: zk
+    environment:
+      ZOOKEEPER_CLIENT_PORT: 2181
+      ZOOKEEPER_TICK_TIME: 2000
+    ports:
+      - "2181:2181"
+
+  kafka:
+    image: confluentinc/cp-kafka:7.0.1
+    container_name: kafka
+    depends_on:
+      - zookeeper
+    environment:
+      KAFKA_ZOOKEEPER_CONNECT: zk:2181
+      KAFKA_BROKER_ID: 1
+
+      # два listener'а: для контейнеров и для хоста (можно оставить один)
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
+      KAFKA_LISTENERS: PLAINTEXT://0.0.0.0:9092,PLAINTEXT_HOST://0.0.0.0:29092
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092,PLAINTEXT_HOST://localhost:29092
+
+      # служебные параметры
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+    ports:
+      - "9092:9092"     # внутренний (для контейнеров можно не публиковать, но пусть будет)
+      - "29092:29092"   # внешний для клиентов с хоста
+
+  kafka-init:
+    image: confluentinc/cp-kafka:7.0.1
+    container_name: kafka-init
+    depends_on:
+      - kafka
+    entrypoint: ["/bin/bash", "-lc"]
+    command: >
+      "until kafka-topics --bootstrap-server kafka:9092 --list >/dev/null 2>&1; do
+         echo 'Waiting for Kafka...'; sleep 2; done;
+       kafka-topics --bootstrap-server kafka:9092 --create --if-not-exists --topic messages           --partitions 3 --replication-factor 1;
+       kafka-topics --bootstrap-server kafka:9092 --create --if-not-exists --topic filtered_messages  --partitions 3 --replication-factor 1;
+       kafka-topics --bootstrap-server kafka:9092 --create --if-not-exists --topic blocked_users      --partitions 3 --replication-factor 1;
+       kafka-topics --bootstrap-server kafka:9092 --create --if-not-exists --topic censored_words     --partitions 1 --replication-factor 1;
+       echo 'Topics created.'; sleep 2;"
+
+  kafka-ui:
+    image: provectuslabs/kafka-ui:v0.7.2
+    container_name: kafka-ui
+    depends_on:
+      - kafka
+    environment:
+      KAFKA_CLUSTERS_0_NAME: local
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:9092
+      KAFKA_CLUSTERS_0_ZOOKEEPER: zk:2181
+    ports:
+      - "8080:8080"
+
+  faust-worker:
+    build:
+      context: .
+      dockerfile: app/Dockerfile
+    container_name: faust-worker
+    depends_on:
+      - kafka
+      - kafka-init
+    environment:
+      - KAFKA_BROKER=kafka:9092
+      - WEB_PORT=6066
+      - APP_ID=chat-filter-v2
+    ports:
+      - "6066:6066"
+
+  producer:
+    image: python:3.11-slim
+    container_name: producer
+    depends_on:
+      - kafka
+    working_dir: /app
+    volumes:
+      - ./app:/app
+    environment:
+      - KAFKA_BROKER=kafka:9092
+    command: ["python","producer.py"]
